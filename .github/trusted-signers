@@ -16,17 +16,26 @@
 # or wrong-but-plausible principal still grants release authority;
 # treat every line as an unconditional grant.
 #
-# Tags signed with the GPG RSA key
-# (`82DE44111B30F91F55BCEB1F414687A3CD7E65B9`, long ID
-# `414687A3CD7E65B9`) — used for v0.13.3 and earlier — are
-# verified via the GPG backend after
+# PGP-signed tags are verified via the GPG backend after
 # `.github/trusted-signers.asc` is imported into the runner keyring.
+# That file holds two keys: the RSA key
+# (`82DE44111B30F91F55BCEB1F414687A3CD7E65B9`, long ID
+# `414687A3CD7E65B9`), which signed v0.3.1 to v0.8.2, and the
+# Ed25519 key (`C45BC7D2FF939BE4E68BE2444CC61D0BC2EBC674`, long ID
+# `4CC61D0BC2EBC674`), which signs the tags after v0.8.2. The RSA
+# key stays so the older tags keep verifying. The Ed25519 key
+# expires on 2028-06-23: when its expiry is extended, re-export it
+# into `.github/trusted-signers.asc`, or the runner sees an expired
+# key and `git verify-tag` rejects the tag. The SSH key below signed
+# v0.1.1 to v0.3.0.
 # `git verify-tag` auto-detects which backend the tag used, so both
 # formats work without conditional logic in the workflow.
 #
-# ED25519 fingerprint: SHA256:POu2Sr8ILb1IM05Vh1cGU3xivjx05QjWoWYhdLc6YHA
-# GPG long ID: 414687A3CD7E65B9 (primary fingerprint
-# `82DE44111B30F91F55BCEB1F414687A3CD7E65B9`).
+# SSH ED25519 fingerprint: SHA256:POu2Sr8ILb1IM05Vh1cGU3xivjx05QjWoWYhdLc6YHA
+# GPG long IDs: 414687A3CD7E65B9 (RSA, primary fingerprint
+# `82DE44111B30F91F55BCEB1F414687A3CD7E65B9`) and 4CC61D0BC2EBC674
+# (Ed25519, primary fingerprint
+# `C45BC7D2FF939BE4E68BE2444CC61D0BC2EBC674`).
 #
 # Adding / removing signers: see AGENTS.md §"Tag signature guard"
 # for the canonical procedure (the ruleset `protect-main` does NOT

@@ -325,9 +325,9 @@ jobs:
           # anchor is the `verify-tag-signature` job in this
           # workflow's `needs:` chain (line ~159), which fails the
           # workflow unless the tag is GPG-signed by a key in
-          # `.github/trusted-signers`. Only the maintainer (GPG key
-          # 414687A3CD7E65B9) holds a signing key on that
-          # allow-list, and they already have ADMIN access to the
+          # `.github/trusted-signers`. Only the maintainer (GPG keys
+          # 4CC61D0BC2EBC674 and 414687A3CD7E65B9) holds a signing
+          # key on that allow-list, and they already have ADMIN access to the
           # repo, so the only way this workflow runs is when the
           # maintainer signs a `v*` SemVer tag locally and pushes it.
           # No `workflow_dispatch` trigger exists by design — a
