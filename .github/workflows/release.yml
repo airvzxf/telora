@@ -18,8 +18,8 @@ on:
   # is tag-push-only — `git tag -s vX.Y.Z && git push origin vX.Y.Z`
   # on the maintainer's workstation is the documented release path
   # (see README.md § Release process). The `verify-tag-signature`
-  # job gates the workflow on a GPG signature from a key in
-  # `.github/trusted-signers`, which a `workflow_dispatch` input
+  # job gates the workflow on a PGP signature from a key in
+  # `.github/trusted-signers.asc`, which a `workflow_dispatch` input
   # would bypass (no tag object exists to verify) — so a manual
   # trigger widened the attack surface for zero operational gain.
   # To re-run a failed release, delete the broken tag locally and
@@ -150,12 +150,14 @@ jobs:
           } >&2
           exit 1
 
-  # Tag-signature guard: verifies that the tag was GPG/SSH-signed by
-  # a key listed in `.github/trusted-signers` before any binary is
+  # Tag-signature guard: verifies that the tag was PGP-signed by
+  # a key listed in `.github/trusted-signers.asc` before any binary is
   # built or published. The allow-list is fetched from `origin/main`
   # (NOT the tagged tree) so revoking a key on main takes effect on
   # the next release — otherwise the trust anchor would be the same
   # object being verified and revocation is structurally impossible.
+  # Only PGP signatures are accepted; unsigned and SSH-signed tags are
+  # rejected.
   verify-tag-signature:
     name: 'Verify · tag is signed by a trusted signer'
     runs-on: ubuntu-latest
@@ -174,84 +176,45 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch allow-list from origin/main
+      - name: Verify tag signature
         # The trust anchor lives on `main`, not on the tagged tree
-        # the workflow is verifying. Reading it from the tagged
-        # tree makes key revocation ineffective: a compromised key
-        # could re-cut a tag pointing at an old commit whose tree
-        # still lists that key, and verification would pass.
+        # the workflow is verifying, so revoking a key on main takes
+        # effect on the next release.
+        env:
+          TAG: ${{ needs.validate-tag-input.outputs.tag }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin main
           mkdir -p "$RUNNER_TEMP/trusted"
-          git show "origin/main:.github/trusted-signers" \
-            > "$RUNNER_TEMP/trusted/allowed_signers"
-          # `.asc` is optional: only imported when the tag is actually
-          # PGP-signed (current and historical telora tags). SSH-only
-          # signers never consult this file.
-          if git show "origin/main:.github/trusted-signers.asc" \
-              > "$RUNNER_TEMP/trusted/allowed_signers.asc" 2>/dev/null; then
-            echo "GPG allow-list fetched"
-          else
-            echo "GPG allow-list absent on origin/main (acceptable; SSH-only signers)"
-            rm -f "$RUNNER_TEMP/trusted/allowed_signers.asc"
+          git show "origin/main:.github/trusted-signers.asc" > "$RUNNER_TEMP/trusted/keys.asc" \
+            || { echo "ERROR: .github/trusted-signers.asc is missing on origin/main" >&2; exit 1; }
+          test -s "$RUNNER_TEMP/trusted/keys.asc" \
+            || { echo "ERROR: .github/trusted-signers.asc is empty on origin/main" >&2; exit 1; }
+          tag_obj="$(git cat-file tag "$TAG" 2>/dev/null || true)"
+          if ! grep -qx -- '-----BEGIN PGP SIGNATURE-----' <<< "$tag_obj"; then
+            echo "ERROR: ${TAG} has no PGP signature; unsigned and SSH-signed tags are not accepted" >&2
+            exit 1
           fi
-          test -s "$RUNNER_TEMP/trusted/allowed_signers" \
-            || { echo "ERROR: empty .github/trusted-signers on origin/main"; exit 1; }
-
-      - name: Configure git to use the trusted signers file
-        # `git verify-tag` consults `gpg.ssh.allowedsignersfile` for
-        # SSH-signed tags and the GPG keyring for PGP-signed tags.
-        # Both paths auto-detect from the tag's signature format.
-        run: |
-          set -euo pipefail
-          git config gpg.format ssh
-          git config gpg.ssh.allowedsignersfile "$RUNNER_TEMP/trusted/allowed_signers"
-
-      - name: Import GPG allow-list if the tag is PGP-signed
-        # Only when the tag being verified is PGP-signed; SSH-signed
-        # tags never need the GPG keyring. Keeps the documented
-        # key-removal path intact.
-        env:
-          TAG: ${{ needs.validate-tag-input.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if git cat-file tag "$TAG" | grep -q 'BEGIN PGP SIGNATURE'; then
-            test -f "$RUNNER_TEMP/trusted/allowed_signers.asc" \
-              || { echo "ERROR: tag is PGP-signed but .github/trusted-signers.asc is missing on origin/main"; exit 1; }
-            gpg --batch --import "$RUNNER_TEMP/trusted/allowed_signers.asc"
-          else
-            echo "Tag uses SSH signature — GPG keyring not required"
-          fi
-
-      - name: Verify tag signature
-        env:
-          TAG: ${{ needs.validate-tag-input.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if git verify-tag "${TAG}"; then
-            echo "✓ ${TAG} is signed by a key in .github/trusted-signers"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import "$RUNNER_TEMP/trusted/keys.asc"
+          gpg --batch --with-colons --list-keys \
+            | awk -F: '$1=="pub"{w=1;next} $1=="fpr"&&w{print $10;w=0}' > "$RUNNER_TEMP/trusted/fingerprints"
+          status=0
+          git -c gpg.format=openpgp verify-tag --raw "$TAG" 2> "$RUNNER_TEMP/trusted/status" || status=$?
+          signer="$(awk '$1=="[GNUPG:]" && $2=="VALIDSIG" {print $NF}' "$RUNNER_TEMP/trusted/status")"
+          if [ "$status" -eq 0 ] \
+            && grep -q '^\[GNUPG:\] GOODSIG ' "$RUNNER_TEMP/trusted/status" \
+            && [ -n "$signer" ] \
+            && grep -qxF "$signer" "$RUNNER_TEMP/trusted/fingerprints"; then
+            echo "✓ ${TAG} is signed by ${signer}, listed in .github/trusted-signers.asc"
             exit 0
           fi
           {
-            echo "ERROR: tag ${TAG} is NOT signed by a key in"
-            echo ".github/trusted-signers (fetched from origin/main)."
-            echo ""
-            echo "Signer info for diagnosis:"
-            git cat-file tag "${TAG}" \
-              | grep -E '^(tagger|-----BEGIN|-----END)' \
-              | head -10 >&2 || true
-            echo ""
-            echo "Allow-list (SSH): $(wc -l < "$RUNNER_TEMP/trusted/allowed_signers") lines"
-            echo ""
-            echo "Either the tag is unsigned, or it was signed by a key"
-            echo "not on the allow-list."
-            echo ""
-            echo "Fix (re-tag with the maintainer's signing key):"
-            echo "  git tag -d ${TAG}"
-            echo "  git push origin :refs/tags/${TAG}"
-            echo "  git tag -s ${TAG} -m 'release: ${TAG#v}'"
-            echo "  git push origin ${TAG}"
+            echo "ERROR: ${TAG} is not signed by a PGP key in .github/trusted-signers.asc (origin/main). Signer: ${signer:-none}"
+            git cat-file tag "$TAG" | grep -E '^(tagger|-----BEGIN)' || true
+            echo "Fix: git tag -d ${TAG} && git push origin :refs/tags/${TAG}"
+            echo "     git tag -s ${TAG} -m 'release: ${TAG#v}' <commit on main> && git push origin ${TAG}"
           } >&2
           exit 1
 
@@ -325,7 +288,7 @@ jobs:
           # anchor is the `verify-tag-signature` job in this
           # workflow's `needs:` chain (line ~159), which fails the
           # workflow unless the tag is GPG-signed by a key in
-          # `.github/trusted-signers`. Only the maintainer (GPG key
+          # `.github/trusted-signers.asc`. Only the maintainer (GPG key
           # 414687A3CD7E65B9) holds a signing
           # key on that allow-list, and they already have ADMIN access to the
           # repo, so the only way this workflow runs is when the
@@ -349,7 +312,7 @@ jobs:
       # trust anchor for the tag's checkout remains the
       # `verify-tag-signature` job upstream in this workflow's
       # `needs:` chain, which fails the workflow unless the tag is
-      # GPG-signed by a key in `.github/trusted-signers`.
+      # PGP-signed by a key in `.github/trusted-signers.asc`.
       - name: Build via Containerfile (inlined, no workspace-script exec)
         run: |
           set -euo pipefail
